@@ -1,0 +1,171 @@
+- name: Create directory for generated client configs
+  ansible.builtin.file:
+    path: /etc/openvpn/client-configs
+    state: directory
+    mode: '0700'
+
+- name: Read client certificates, keys, and Cloak UID
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - /etc/openvpn/ca.crt
+    - "/etc/openvpn/easy-rsa/pki/issued/{{ openvpn_client_name }}.crt"
+    - "/etc/openvpn/easy-rsa/pki/private/{{ openvpn_client_name }}.key"
+    - "/etc/cloak/uid_{{ openvpn_client_name }}.txt"
+  register: openvpn_client_crypto_files
+
+- name: Set facts for current client
+  ansible.builtin.set_fact:
+    openvpn_client_ca_crt: "{{ openvpn_client_crypto_files.results[0].content | b64decode | trim }}"
+    openvpn_client_crt: >-
+      {{ openvpn_client_crypto_files.results[1].content
+      | b64decode
+      | regex_search('-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----') }}
+    openvpn_client_key: "{{ openvpn_client_crypto_files.results[2].content | b64decode | trim }}"
+    openvpn_client_cloak_uid: "{{ openvpn_client_crypto_files.results[3].content | b64decode | trim }}"
+
+- name: Generate Android .ovpn profile (for Termux + OpenVPN for Android)
+  ansible.builtin.template:
+    src: templates/client_android.ovpn.j2
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-android.ovpn"
+    mode: '0600'
+
+- name: Generate Desktop (Linux/Windows) .ovpn profile
+  ansible.builtin.template:
+    src: templates/client_desktop.ovpn.j2
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-desktop.ovpn"
+    mode: '0600'
+
+- name: Generate Cloak JSON config
+  ansible.builtin.copy:
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-cloak.json"
+    mode: '0600'
+    content: |
+      {
+        "Transport": "direct",
+        "ProxyMethod": "openvpn",
+        "EncryptionMethod": "aes-128-gcm",
+        "UID": "{{ openvpn_client_cloak_uid }}",
+        "PublicKey": "{{ openvpn_cloak_pub_key }}",
+        "ServerName": "{{ openvpn_cloak_sni | regex_replace('^https?://', '') }}",
+        "NumConn": {{ openvpn_cloak_num_conn }},
+        "BrowserSig": "chrome",
+        "StreamTimeout": 300
+      }
+
+- name: Generate Linux helper script
+  ansible.builtin.copy:
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-start-linux.sh"
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+      ./ck-client -c "$DIR/{{ openvpn_client_name }}-cloak.json" -s {{ ansible_default_ipv4.address }} -p 443 -l 1984 &
+      CK_PID=$!
+      trap "kill $CK_PID 2>/dev/null" EXIT
+      sleep 1
+      sudo openvpn --config "$DIR/{{ openvpn_client_name }}-desktop.ovpn"
+
+- name: Generate Linux systemd service for ck-client
+  ansible.builtin.copy:
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-cloak.service"
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Cloak Client for OpenVPN ({{ openvpn_client_name }})
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/ck-client -c /etc/cloak/{{ openvpn_client_name }}-cloak.json -s {{ ansible_default_ipv4.address }} -p 443 -l 1984
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Generate Linux systemd installer script
+  ansible.builtin.copy:
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-install-systemd.sh"
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      set -e
+      DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+      if [ ! -f "$DIR/ck-client" ]; then
+        echo "Ошибка: положите бинарник ck-client рядом со скриптом перед запуском."
+        exit 1
+      fi
+      sudo install -m 0755 "$DIR/ck-client" /usr/local/bin/ck-client
+      sudo mkdir -p /etc/cloak
+      sudo install -m 0600 "$DIR/{{ openvpn_client_name }}-cloak.json" /etc/cloak/{{ openvpn_client_name }}-cloak.json
+      sudo install -m 0644 "$DIR/{{ openvpn_client_name }}-cloak.service" /etc/systemd/system/cloak-client.service
+      sudo systemctl daemon-reload
+      sudo systemctl enable --now cloak-client.service
+      echo "Готово! Сервис cloak-client запущен в фоне на 127.0.0.1:1984."
+
+- name: Generate Windows helper batch script
+  ansible.builtin.copy:
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-start-windows.bat"
+    mode: '0644'
+    content: |
+      @echo off
+      cd /d "%~dp0"
+      start "Cloak Client" /min ck-client.exe -c "{{ openvpn_client_name }}-cloak.json" -s {{ ansible_default_ipv4.address }} -p 443 -l 1984
+      timeout /t 2 /nobreak >nul
+      "C:\Program Files\OpenVPN\bin\openvpn-gui.exe" --connect "{{ openvpn_client_name }}-desktop.ovpn"
+
+- name: Generate Android Termux setup and run script
+  ansible.builtin.copy:
+    dest: "/etc/openvpn/client-configs/{{ openvpn_client_name }}-termux.sh"
+    mode: '0755'
+    content: |
+      #!/data/data/com.termux/files/usr/bin/bash
+      set -e
+
+      echo ">>> Установка wget (если не установлен)..."
+      pkg update -y && pkg install -y wget
+
+      echo ">>> Скачивание бинарника ck-client под ARM64..."
+      wget -O ~/ck-client "https://github.com/cbeuw/Cloak/releases/download/{{ openvpn_cloak_ver }}/ck-client-linux-arm64-{{ openvpn_cloak_ver }}"
+      chmod +x ~/ck-client
+
+      echo ">>> Поиск конфига {{ openvpn_client_name }}-cloak.json в Загрузках..."
+      if [ -f ~/storage/downloads/{{ openvpn_client_name }}-cloak.json ]; then
+        cp ~/storage/downloads/{{ openvpn_client_name }}-cloak.json ~/cloak.json
+      elif [ -f ~/downloads/{{ openvpn_client_name }}-cloak.json ]; then
+        cp ~/downloads/{{ openvpn_client_name }}-cloak.json ~/cloak.json
+      else
+        echo "Файл {{ openvpn_client_name }}-cloak.json не найден в Загрузках."
+        echo "Сохраните его из Telegram в Загрузки и запустите скрипт ещё раз (или скопируйте вручную в ~/cloak.json)."
+        exit 1
+      fi
+
+      cat << 'EOF' > ~/vpn.sh
+      #!/data/data/com.termux/files/usr/bin/bash
+      echo "Запуск Cloak на 127.0.0.1:1984... Не закрывайте Termux."
+      ~/ck-client -c ~/cloak.json -s {{ ansible_default_ipv4.address }} -p 443 -l 1984
+      EOF
+      chmod +x ~/vpn.sh
+
+      echo "=========================================="
+      echo "Установка завершена! Запускаю Cloak..."
+      echo "В следующий раз для запуска просто вводите: ./vpn.sh"
+      echo "=========================================="
+      ~/vpn.sh
+
+- name: Fetch generated client configs to local machine
+  ansible.builtin.fetch:
+    src: "/etc/openvpn/client-configs/{{ item }}"
+    dest: "{{ openvpn_local_configs_dir }}/{{ openvpn_client_name }}/{{ item }}"
+    flat: true
+  loop:
+    - "{{ openvpn_client_name }}-android.ovpn"
+    - "{{ openvpn_client_name }}-desktop.ovpn"
+    - "{{ openvpn_client_name }}-cloak.json"
+    - "{{ openvpn_client_name }}-start-linux.sh"
+    - "{{ openvpn_client_name }}-start-windows.bat"
+    - "{{ openvpn_client_name }}-cloak.service"
+    - "{{ openvpn_client_name }}-install-systemd.sh"
+    - "{{ openvpn_client_name }}-termux.sh"

@@ -1,0 +1,11 @@
+openvpn_network: "10.8.0.0"
+openvpn_clients:
+  - android_phone
+openvpn_unbound: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+
+# Настройки Cloak
+openvpn_cloak_ver: "v2.12.0"
+openvpn_cloak_sni: "bing.com"
+openvpn_cloak_redir_addr: "bing.com"
+openvpn_cloak_num_conn: 4
+openvpn_local_configs_dir: "./files"

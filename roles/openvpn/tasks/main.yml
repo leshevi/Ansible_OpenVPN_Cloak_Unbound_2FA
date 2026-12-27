@@ -1,0 +1,506 @@
+---
+- name: Installing required packages
+  ansible.builtin.apt:
+    name:
+      - openvpn
+      - easy-rsa
+      - iptables-persistent
+      - unbound
+      - vnstat
+      - curl
+      - cron
+      - libpam-google-authenticator
+      - systemd-timesyncd
+      - ntpdate
+      - qrencode
+    state: present
+    update_cache: true
+
+- name: Disabling the conflicting systemd-resolved
+  ansible.builtin.systemd:
+    name: systemd-resolved
+    state: stopped
+    enabled: false
+
+- name: Removing a broken link resolv.conf from systemd
+  ansible.builtin.file:
+    path: /etc/resolv.conf
+    state: absent
+
+- name: Setting up clean DNS for server operation (Cloudflare/Google)
+  ansible.builtin.copy:
+    dest: /etc/resolv.conf
+    content: |
+      nameserver 1.1.1.1
+      nameserver 8.8.8.8
+    mode: '0644'
+
+- name: Enable time synchronization
+  ansible.builtin.command: timedatectl set-ntp true
+  changed_when: false
+
+- name: Settings IP Forwarding and TCP BBR (anti TCP-over-TCP lag)
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: true
+  loop:
+    - { name: 'net.ipv4.ip_forward', value: '1' }
+    - { name: 'net.core.default_qdisc', value: 'fq' }
+    - { name: 'net.ipv4.tcp_congestion_control', value: 'bbr' }
+
+# --- IPTables Firewall (IPv4 + Drop IPv6) ---
+- name: Allow loopback traffic (IPv4)
+  ansible.builtin.iptables:
+    chain: INPUT
+    in_interface: lo
+    jump: ACCEPT
+
+- name: Allow established and related connections (IPv4)
+  ansible.builtin.iptables:
+    chain: INPUT
+    ctstate: ESTABLISHED,RELATED
+    jump: ACCEPT
+
+- name: Allow incoming SSH
+  ansible.builtin.iptables:
+    chain: INPUT
+    protocol: tcp
+    destination_port: "{{ ansible_port | default(22) }}"
+    ctstate: NEW
+    jump: ACCEPT
+
+- name: Allow incoming HTTPS / Cloak (443/tcp)
+  ansible.builtin.iptables:
+    chain: INPUT
+    protocol: tcp
+    destination_port: 443
+    ctstate: NEW
+    jump: ACCEPT
+
+- name: Allow DNS and internal traffic from VPN subnet on tun0
+  ansible.builtin.iptables:
+    chain: INPUT
+    in_interface: tun+
+    source: "{{ openvpn_network }}/24"
+    jump: ACCEPT
+
+- name: Allow forwarding from VPN tunnel to internet
+  ansible.builtin.iptables:
+    chain: FORWARD
+    in_interface: tun+
+    source: "{{ openvpn_network }}/24"
+    jump: ACCEPT
+
+- name: Allow forwarding for established VPN return traffic
+  ansible.builtin.iptables:
+    chain: FORWARD
+    out_interface: tun+
+    ctstate: ESTABLISHED,RELATED
+    jump: ACCEPT
+
+- name: Configure NAT (MASQUERADE) for VPN clients
+  ansible.builtin.iptables:
+    table: nat
+    chain: POSTROUTING
+    source: "{{ openvpn_network }}/24"
+    jump: MASQUERADE
+
+- name: Set default INPUT and FORWARD policies to DROP (IPv4)
+  ansible.builtin.iptables:
+    chain: "{{ item }}"
+    policy: DROP
+  loop:
+    - INPUT
+    - FORWARD
+
+- name: Block all IPv6 traffic via ip6tables (prevent leaks)
+  ansible.builtin.iptables:
+    ip_version: ipv6
+    chain: "{{ item }}"
+    policy: DROP
+  loop:
+    - INPUT
+    - FORWARD
+    - OUTPUT
+
+- name: Save IPv4 and IPv6 iptables rules for netfilter-persistent
+  ansible.builtin.shell: |
+    iptables-save > /etc/iptables/rules.v4
+    ip6tables-save > /etc/iptables/rules.v6
+  changed_when: false
+
+# --- CrowdSec + IPTables Bouncer ---
+- name: Install CrowdSec repository script
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      curl -s https://install.crowdsec.net | bash
+    executable: /bin/bash
+  args:
+    creates: /etc/apt/sources.list.d/crowdsec_crowdsec.list
+  changed_when: false
+
+- name: Install CrowdSec and iptables firewall bouncer
+  ansible.builtin.apt:
+    name:
+      - crowdsec
+      - crowdsec-firewall-bouncer-iptables
+    state: present
+    update_cache: true
+
+- name: Install CrowdSec Linux and SSHD collections
+  ansible.builtin.command: cscli collections install crowdsecurity/linux crowdsecurity/sshd
+  register: openvpn_cs_collections
+  changed_when: "'already installed' not in openvpn_cs_collections.stderr"
+  notify: Restart crowdsec
+
+- name: Configure CrowdSec to read SSHD logs via journalctl (Debian 12+)
+  ansible.builtin.copy:
+    dest: /etc/crowdsec/acquis.d/sshd-journal.yaml
+    mode: '0644'
+    content: |
+      source: journalctl
+      journalctl_filter:
+        - "_SYSTEMD_UNIT=ssh.service"
+      labels:
+        type: syslog
+  notify: Restart crowdsec
+
+- name: Whitelist current Ansible controller IP in CrowdSec
+  ansible.builtin.copy:
+    dest: /etc/crowdsec/parsers/s02-enrich/my-whitelist.yaml
+    mode: '0644'
+    content: |
+      name: custom/my-whitelist
+      description: "Whitelist Ansible deployment IP"
+      whitelist:
+        reason: "Admin / Ansible runner IP"
+        ip:
+          - "{{ ansible_env.SSH_CLIENT.split()[0] }}"
+  when: ansible_env.SSH_CLIENT is defined
+  notify: Restart crowdsec
+
+- name: Enable and start CrowdSec and firewall bouncer
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - crowdsec
+    - crowdsec-firewall-bouncer
+
+# --- PKI & OpenVPN ---
+- name: Initializing Easy-RSA and PKI
+  ansible.builtin.shell: |
+    make-cadir /etc/openvpn/easy-rsa
+    cd /etc/openvpn/easy-rsa
+    ./easyrsa init-pki
+    ./easyrsa --batch build-ca nopass
+    ./easyrsa --batch gen-dh
+    ./easyrsa --batch build-server-full server nopass
+    openvpn --genkey --secret ta.key
+    ./easyrsa gen-crl
+  args:
+    creates: /etc/openvpn/easy-rsa/pki/ca.crt
+
+- name: Copying server keys
+  ansible.builtin.copy:
+    src: "/etc/openvpn/easy-rsa/{{ item.src }}"
+    dest: "/etc/openvpn/{{ item.dest }}"
+    remote_src: true
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: 'pki/ca.crt', dest: 'ca.crt', mode: '0644' }
+    - { src: 'pki/issued/server.crt', dest: 'server.crt', mode: '0644' }
+    - { src: 'pki/private/server.key', dest: 'server.key', mode: '0600' }
+    - { src: 'pki/dh.pem', dest: 'dh.pem', mode: '0644' }
+    - { src: 'ta.key', dest: 'ta.key', mode: '0600' }
+    - { src: 'pki/crl.pem', dest: 'crl.pem', mode: '0644' }
+
+- name: Server configuration OpenVPN
+  ansible.builtin.template:
+    src: templates/server.conf.j2
+    dest: /etc/openvpn/server.conf
+    mode: "0644"
+  notify: Restart openvpn
+
+- name: Generating client certificates
+  ansible.builtin.command: "./easyrsa --batch build-client-full {{ item }} nopass"
+  args:
+    chdir: /etc/openvpn/easy-rsa
+    creates: "/etc/openvpn/easy-rsa/pki/issued/{{ item }}.crt"
+  loop: "{{ openvpn_clients }}"
+
+- name: Script for revoking certificates
+  ansible.builtin.copy:
+    dest: /usr/local/bin/revoke-vpn.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      cd /etc/openvpn/easy-rsa
+      ./easyrsa --batch revoke "$1"
+      ./easyrsa gen-crl
+      cp pki/crl.pem /etc/openvpn/crl.pem
+      systemctl restart openvpn@server
+
+# --- 2FA (Google Authenticator) ---
+- name: Setting up PAM for OpenVPN
+  ansible.builtin.copy:
+    dest: /etc/pam.d/openvpn
+    content: |
+      auth required pam_google_authenticator.so secret=/etc/openvpn/2fa/${USER}.google_authenticator user=root
+      account required pam_permit.so
+    mode: "0644"
+
+- name: Creating a directory for 2FA secrets
+  ansible.builtin.file:
+    path: /etc/openvpn/2fa
+    state: directory
+    mode: '0700'
+    owner: root
+
+- name: Script for generating a user's QR code
+  ansible.builtin.copy:
+    dest: /usr/local/bin/generate-2fa.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      USER_NAME=$1
+      if [ -z "$USER_NAME" ]; then
+        echo "Использование: $0 <имя_клиента>"
+        exit 1
+      fi
+      SECRET_FILE="/etc/openvpn/2fa/${USER_NAME}.google_authenticator"
+      google-authenticator -t -d -f -r 3 -R 30 -W -s "$SECRET_FILE"
+      SECRET=$(head -n 1 "$SECRET_FILE")
+      echo "=========================================="
+      echo "Клиент: $USER_NAME"
+      echo "Секрет для ручного ввода: $SECRET"
+      echo "QR-код:"
+      qrencode -t ANSIUTF8 "otpauth://totp/${USER_NAME}@VPN?secret=${SECRET}"
+      echo "=========================================="
+
+- name: Enabling the PAM plugin in the server configuration
+  ansible.builtin.lineinfile:
+    path: /etc/openvpn/server.conf
+    line: 'plugin /usr/lib/x86_64-linux-gnu/openvpn/plugins/openvpn-plugin-auth-pam.so openvpn'
+  notify: Restart openvpn
+
+# --- Telegram Notifications ---
+- name: Creating a directory for scripts
+  ansible.builtin.file:
+    path: /etc/openvpn/scripts
+    state: directory
+    mode: '0755'
+
+- name: Creating a Notification Script for Telegram
+  ansible.builtin.copy:
+    dest: /etc/openvpn/scripts/telegram-notify.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      TOKEN="{{ lookup('env', 'TELEGRAM_TOKEN') }}"
+      CHAT_ID="{{ lookup('env', 'TELEGRAM_CHAT_ID') }}"
+
+      if [ "$script_type" == "client-connect" ]; then
+        MSG="✅ *VPN Вход*
+      👤 Клиент: \`${common_name}\`
+      🌐 IP: \`${trusted_ip}\`
+      📅 Время: $(date '+%Y-%m-%d %H:%M:%S')"
+      elif [ "$script_type" == "client-disconnect" ]; then
+        RECV=$((bytes_received / 1024 / 1024))
+        SENT=$((bytes_sent / 1024 / 1024))
+        MSG="❌ *VPN Выход*
+      👤 Клиент: \`${common_name}\`
+      📥 Получено: ${RECV} MB
+      📤 Отправлено: ${SENT} MB
+      ⏳ Сессия завершена!"
+      fi
+
+      curl -s -X POST "https://api.telegram.org/bot{TOKEN}/sendMessage" \
+            -d "chat_id=${CHAT_ID}" \
+            -d "parse_mode=Markdown" \
+            -d "text=${MSG}"
+
+- name: Configuring OpenVPN to Run a Script on Connection
+  ansible.builtin.lineinfile:
+    path: /etc/openvpn/server.conf
+    line: "{{ item }}"
+  loop:
+    - "script-security 2"
+    - "client-connect /etc/openvpn/scripts/telegram-notify.sh"
+    - "client-disconnect /etc/openvpn/scripts/telegram-notify.sh"
+  notify: Restart openvpn
+
+# --- Cloak Server ---
+- name: Create cloak directory
+  ansible.builtin.file:
+    path: /etc/cloak
+    state: directory
+    mode: '0750'
+
+- name: Download ck-server binary
+  ansible.builtin.get_url:
+    url: "https://github.com/cbeuw/Cloak/releases/download/{{ openvpn_cloak_ver }}/ck-server-linux-amd64-{{ openvpn_cloak_ver }}"
+    dest: /usr/local/bin/ck-server
+    mode: '0755'
+
+- name: Generate Cloak keys and AdminUID
+  ansible.builtin.shell: |
+    /usr/local/bin/ck-server -k > /etc/cloak/keys.txt
+    /usr/local/bin/ck-server -u > /etc/cloak/admin_uid.txt
+  args:
+    creates: /etc/cloak/keys.txt
+
+- name: Read generated Cloak keys
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - /etc/cloak/keys.txt
+    - /etc/cloak/admin_uid.txt
+  register: openvpn_cloak_raw_keys
+
+- name: Set Cloak key facts
+  ansible.builtin.set_fact:
+    openvpn_cloak_pub_key: "{{ (openvpn_cloak_raw_keys.results[0].content | b64decode).split(',')[0] | trim }}"
+    openvpn_cloak_priv_key: "{{ (openvpn_cloak_raw_keys.results[0].content | b64decode).split(',')[1] | trim }}"
+    openvpn_cloak_admin_uid: "{{ (openvpn_cloak_raw_keys.results[1].content | b64decode) | trim }}"
+
+- name: Generate individual UIDs for each client
+  ansible.builtin.shell: "/usr/local/bin/ck-server -u > /etc/cloak/uid_{{ item }}.txt"
+  args:
+    creates: "/etc/cloak/uid_{{ item }}.txt"
+  loop: "{{ openvpn_clients }}"
+
+- name: Read all client UIDs for BypassUID
+  ansible.builtin.slurp:
+    src: "/etc/cloak/uid_{{ item }}.txt"
+  loop: "{{ openvpn_clients }}"
+  register: openvpn_all_client_uids_raw
+
+- name: Build BypassUID list
+  ansible.builtin.set_fact:
+    openvpn_cloak_bypass_uids: "{{ openvpn_all_client_uids_raw.results | map(attribute='content') | map('b64decode') | map('trim') | list }}"
+
+- name: Create ckserver.json
+  ansible.builtin.copy:
+    dest: /etc/cloak/ckserver.json
+    mode: '0600'
+    content: |
+      {
+        "ProxyBook": {
+          "openvpn": [
+            "tcp",
+            "127.0.0.1:1194"
+          ]
+        },
+        "BindAddr": [
+          ":443"
+        ],
+        "BypassUID": {{ openvpn_cloak_bypass_uids | to_json }},
+        "RedirAddr": "{{ openvpn_cloak_redir_addr }}",
+        "PrivateKey": "{{ openvpn_cloak_priv_key }}",
+        "AdminUID": "{{ openvpn_cloak_admin_uid }}",
+        "DatabasePath": "/etc/cloak/userinfo.db",
+        "StreamTimeout": 300
+      }
+  notify: Restart cloak
+
+- name: Create systemd unit for ck-server
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/cloak.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Cloak Server
+      After=network.target openvpn@server.service
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/ck-server -c /etc/cloak/ckserver.json
+      Restart=always
+      RestartSec=3
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart cloak
+
+- name: Ensure empty ads.conf exists before starting Unbound
+  ansible.builtin.file:
+    path: /etc/unbound/ads.conf
+    state: touch
+    mode: '0644'
+    modification_time: preserve
+    access_time: preserve
+
+# --- Unbound DNS + AdBlock ---
+- name: Configuration Unbound (DNS + AdBlock)
+  ansible.builtin.template:
+    src: templates/unbound.conf.j2
+    dest: /etc/unbound/unbound.conf
+    mode: "0644"
+  notify: Restart unbound
+
+- name: Making Unbound Depend on OpenVPN (Systemd Override)
+  ansible.builtin.file:
+    path: /etc/systemd/system/unbound.service.d
+    state: directory
+    mode: '0755'
+
+- name: Setting up VPN interface waiting
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/unbound.service.d/wait-for-vpn.conf
+    content: |
+      [Unit]
+      After=openvpn@server.service
+      Requires=openvpn@server.service
+    mode: '0644'
+  notify: Restart unbound
+
+- name: Ad list update script
+  ansible.builtin.copy:
+    dest: /usr/local/bin/update-ads.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      TMP_FILE=$(mktemp)
+      if curl -fsSL "{{ openvpn_unbound }}" | grep '^0\.0\.0\.0' | awk '{print "local-zone: \""$2"\" static"}' > "$TMP_FILE" && [ -s "$TMP_FILE" ]; then
+        mv "$TMP_FILE" /etc/unbound/ads.conf
+        chmod 0644 /etc/unbound/ads.conf
+        unbound-checkconf && systemctl restart unbound
+      else
+        rm -f "$TMP_FILE"
+        exit 1
+      fi
+
+- name: Running the ad blocker for the first time
+  ansible.builtin.command: /usr/local/bin/update-ads.sh
+  args:
+    creates: /etc/unbound/ads.conf
+
+- name: Schedule weekly adblock list update via cron
+  ansible.builtin.cron:
+    name: "Update Unbound adblock list"
+    minute: "0"
+    hour: "4"
+    weekday: "0"
+    user: root
+    job: "/usr/local/bin/update-ads.sh >/dev/null 2>&1"
+
+- name: Enable and start OpenVPN, Cloak, and Unbound
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop:
+    - openvpn@server
+    - cloak
+    - unbound
+
+# --- Client Configs ---
+- name: Compiling .ovpn and Cloak JSON files for download
+  ansible.builtin.include_tasks: generate_client_configs.yml
+  loop: "{{ openvpn_clients }}"
+  loop_control:
+    loop_var: openvpn_client_name

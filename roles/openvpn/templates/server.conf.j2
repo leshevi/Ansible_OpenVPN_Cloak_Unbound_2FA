@@ -1,0 +1,43 @@
+local 127.0.0.1
+port 1194
+proto tcp-server
+dev tun
+
+ca /etc/openvpn/ca.crt
+cert /etc/openvpn/server.crt
+key /etc/openvpn/server.key
+dh /etc/openvpn/dh.pem
+crl-verify /etc/openvpn/crl.pem
+
+server {{ openvpn_network }} 255.255.255.0
+topology subnet
+ifconfig-pool-persist /var/log/openvpn/ipp.txt
+
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS {{ openvpn_network | regex_replace('\.0$', '.1') }}"
+
+cipher AES-256-GCM
+auth SHA256
+tls-version-min 1.2
+
+reneg-sec 0
+verify-client-cert require
+username-as-common-name
+
+user nobody
+group nogroup
+persist-key
+persist-tun
+
+# Оптимизация TCP-over-TCP
+tcp-nodelay
+sndbuf 0
+rcvbuf 0
+push "sndbuf 0"
+push "rcvbuf 0"
+mssfix 1360
+
+keepalive 10 60
+
+status /var/log/openvpn/openvpn-status.log
+verb 3

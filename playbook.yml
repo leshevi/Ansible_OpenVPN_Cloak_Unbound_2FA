@@ -1,0 +1,6 @@
+- name: Deploy OpenVPN + Cloak + Unbound + 2FA
+  hosts: all
+  become: true
+  gather_facts: true
+  roles:
+    - openvpn

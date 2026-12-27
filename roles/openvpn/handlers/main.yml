@@ -1,0 +1,19 @@
+- name: Restart openvpn
+  ansible.builtin.systemd:
+    name: openvpn@server
+    state: restarted
+
+- name: Restart cloak
+  ansible.builtin.systemd:
+    name: cloak
+    state: restarted
+
+- name: Restart unbound
+  ansible.builtin.systemd:
+    name: unbound
+    state: restarted
+
+- name: Restart crowdsec
+  ansible.builtin.systemd:
+    name: crowdsec
+    state: restarted

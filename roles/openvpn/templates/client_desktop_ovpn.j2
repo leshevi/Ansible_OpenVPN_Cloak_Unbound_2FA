@@ -1,0 +1,42 @@
+client
+dev tun
+proto tcp-client
+
+# Подключаемся к локальному клиенту Cloak
+remote 127.0.0.1 1984
+
+# Критично для десктопа: исключаем IP сервера из VPN, чтобы избежать петли маршрутизации
+route {{ ansible_default_ipv4.address }} 255.255.255.255 net_gateway
+
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+
+# Настройки 2FA (Google Authenticator) и шифрования
+reneg-sec 0
+auth-user-pass
+remote-cert-tls server
+
+cipher AES-256-GCM
+auth SHA256
+tls-version-min 1.2
+
+# Оптимизация TCP-over-TCP
+sndbuf 0
+rcvbuf 0
+mssfix 1360
+
+verb 3
+
+<ca>
+{{ openvpn_client_ca_crt }}
+</ca>
+
+<cert>
+{{ openvpn_client_crt }}
+</cert>
+
+<key>
+{{ openvpn_client_key }}
+</key>

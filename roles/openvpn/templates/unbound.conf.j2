@@ -1,0 +1,34 @@
+server:
+    # Слушаем только локальный интерфейс и шлюз VPN-туннеля (защита от открытого DNS-резолвера)
+    interface: 127.0.0.1
+    interface: {{ openvpn_network | regex_replace('\.0$', '.1') }}
+    port: 53
+
+    do-ip4: yes
+    do-ip6: no
+    do-udp: yes
+    do-tcp: yes
+
+    # Разрешаем запросы только от локальной машины и VPN-клиентов
+    access-control: 127.0.0.0/8 allow
+    access-control: {{ openvpn_network }}/24 allow
+    access-control: 0.0.0.0/0 refuse
+
+    # Приватность и кэширование
+    hide-identity: yes
+    hide-version: yes
+    harden-glue: yes
+    harden-dnssec-stripped: yes
+    use-caps-for-id: no
+    edns-buffer-size: 1232
+    prefetch: yes
+    num-threads: 1
+
+    # Подключаем список блокировки рекламы из update-ads.sh
+    include: "/etc/unbound/ads.conf"
+
+# Форвардинг запросов к быстрым апстрим-резолверам (можно заменить на DNS-over-TLS при желании)
+forward-zone:
+    name: "."
+    forward-addr: 1.1.1.1
+    forward-addr: 8.8.8.8
