@@ -20,7 +20,7 @@ cipher AES-256-GCM
 auth SHA256
 tls-version-min 1.2
 
-reneg-sec 0
+auth-gen-token 86400
 verify-client-cert require
 username-as-common-name
 
@@ -37,7 +37,7 @@ push "sndbuf 0"
 push "rcvbuf 0"
 mssfix 1360
 
-keepalive 10 60
+keepalive 15 120
 
 status /var/log/openvpn/openvpn-status.log
 verb 3
