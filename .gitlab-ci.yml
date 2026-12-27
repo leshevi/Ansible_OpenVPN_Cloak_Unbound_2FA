@@ -1,0 +1,111 @@
+---
+stages:
+  - ⚒️tool_creation
+  - lint
+  - 🚀deploy
+
+variables:
+  ANSIBLE_PYTHON_INTERPRETER: /usr/bin/python3
+  ANSIBLE_REMOTE_TMP: /tmp
+  ANSIBLE_FORCE_COLOR: 'true'
+  ANSIBLE_STARATEGY: linear
+  ANSIBLE_PIPELINING: 1
+  ANSIBLE_BECOME_USER: root
+  ANSIBLE_BECOME_ASKPASS: 'False'
+  ANSIBLE_FORCE_HANDLER: 'True'
+  ANSIBLE_ASK_PASS: 'False'
+  ANSIBLE_NOCOWS: 1
+  ANSIBLE_STDOUT_CALLBACK: "ansible.builtin.default"
+  ANSIBLE_RESULT_FORMAT: yaml
+  ANSIBLE_HOST_KEY_CHECKING: 'false'
+  ANSIBLE_DEPRECATION_WARNINGS: 'false'
+  ANSIBLE_TIMEOUT: 120
+  TW_API_URL: "https://api.timeweb.cloud/api/v1/servers"
+  ARCHIVE: "$CI_PROJECT_DIR/files"
+  TARGET_COMMENT: openvpn
+
+image: registry.gitlab.com/ansible_playbooks7843206/best_practices_alpine/ee:docker
+
+.ssh_setup:
+  before_script:
+    - eval $(ssh-agent -s)
+    - echo "$SSH_ROOT_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+
+🔨generate_inventory:
+  stage: ⚒️tool_creation
+  tags:
+    - docker-debian
+  when: manual
+  extends: .ssh_setup
+  script:
+    - mkdir -p $ARCHIVE
+    - |
+      curl -s -X GET "$TW_API_URL" \
+        -H "Authorization: Bearer $TOKEN_TIMEWEB" | jq --arg target "$TARGET_COMMENT" '
+      # Сначала фильтруем только нужные серверы
+      [.servers[] | select(.comment == $target)] as $filtered |
+      {
+        "all": {
+          "hosts": (
+            $filtered | map({
+              key: .name,
+              value: {
+                ansible_host: (.networks[].ips[] | select(.type == "ipv4") | .ip),
+                ansible_user: "ansible",
+                tw_comment: .comment
+              }
+            }) | from_entries
+          )
+        }
+      }' > dynamic_inventory.json
+
+    # Проверка результата
+    - cat dynamic_inventory.json
+    # Проверка связи (используем пользователя ansible, так как он в cloud-init)
+    - ansible all -i ./dynamic_inventory.json -m ping
+
+  artifacts:
+    paths:
+      - ./dynamic_inventory.json
+    expire_in: 1 hour
+
+🎉ansible_lint_test:
+  stage: lint
+  dependencies:
+    - 🔨generate_inventory
+  extends: .ssh_setup
+  when: manual
+  tags:
+    - docker-debian
+  script:
+    - ansible --version
+    - ansible-lint --version
+    - cat dynamic_inventory.json
+    - ansible-lint -q --offline
+
+
+🚀deploy_roles:
+  stage: 🚀deploy
+  tags:
+    - docker-debian
+  extends: .ssh_setup
+  when: manual
+  dependencies:
+    - 🎉ansible_lint_test
+    - 🔨generate_inventory
+  script:
+    - |
+      echo "Current directory structure:"
+      ls -la
+
+      echo "Inventory file:"
+      cat dynamic_inventory.json
+
+      echo "Running playbook..."
+
+      ansible-playbook -i dynamic_inventory.json  playbook.yml
+
+  artifacts:
+    paths:
+      - $ARCHIVE
+    expire_in: 1 hour
