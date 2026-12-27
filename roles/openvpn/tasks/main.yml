@@ -86,6 +86,14 @@
     source: "{{ openvpn_network }}/24"
     jump: ACCEPT
 
+- name: Drop QUIC (UDP 443) from VPN clients so YouTube uses TCP
+  ansible.builtin.iptables:
+    chain: FORWARD
+    in_interface: tun+
+    protocol: udp
+    destination_port: 443
+    jump: DROP
+
 - name: Allow forwarding from VPN tunnel to internet
   ansible.builtin.iptables:
     chain: FORWARD
