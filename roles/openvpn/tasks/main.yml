@@ -351,7 +351,7 @@
 
 - name: Download ck-server binary
   ansible.builtin.get_url:
-    url: "https://github.com/cbeuw/Cloak/releases/download/{{ openvpn_cloak_ver }}/ck-server-linux-amd64-{{ openvpn_cloak_ver }}"
+    url: "https://github.com/cbeuw/Cloak/releases/download/v{{ openvpn_cloak_ver }}/ck-server-linux-amd64-v{{ openvpn_cloak_ver }}"
     dest: /usr/local/bin/ck-server
     mode: '0755'
 
