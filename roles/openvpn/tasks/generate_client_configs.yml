@@ -128,7 +128,7 @@
       pkg update -y && pkg install -y wget
 
       echo ">>> Скачивание бинарника ck-client под ARM64..."
-      wget -O ~/ck-client "https://github.com/cbeuw/Cloak/releases/download/{{ openvpn_cloak_ver }}/ck-client-linux-arm64-{{ openvpn_cloak_ver }}"
+      wget -O ~/ck-client "https://github.com/cbeuw/Cloak/releases/download/v{{ openvpn_cloak_ver }}-1/ck-client-{{ openvpn_cloak_ver }}-signed.apk"
       chmod +x ~/ck-client
 
       echo ">>> Поиск конфига {{ openvpn_client_name }}-cloak.json в Загрузках..."
